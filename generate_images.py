@@ -159,6 +159,8 @@ def main() -> int:
         help="Prompt source: rule-based, or LLM-described with rule fallback (needs Ollama)",
     )
     parser.add_argument("--llm", default=DEFAULT_LLM, help="Ollama model for --prompts llm")
+    parser.add_argument("--llm-cpu", action="store_true",
+                        help="Run the LLM on the CPU (for models larger than the GPU)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face model id or local path")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -187,7 +189,7 @@ def main() -> int:
     for r in recipes:
         if args.prompts == "llm":
             print(f"Writing prompts with {args.llm}: {r.title}")
-            plans[r.id] = build_llm_prompts(r, args.llm)
+            plans[r.id] = build_llm_prompts(r, args.llm, cpu=args.llm_cpu)
         else:
             plans[r.id] = build_prompts(r)
 

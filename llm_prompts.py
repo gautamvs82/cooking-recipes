@@ -19,7 +19,7 @@ too often to be trusted with it.
 The rule-based description of each step is passed to the LLM as parser notes
 to correct and enrich, which keeps a small model from inventing the wrong food.
 
-Results are cached in prompts/<recipe_id>.json (raw LLM fields plus the final
+Results are cached in prompts/<recipe_id>-<model>.json (raw LLM fields plus the final
 prompts) so they are reproducible, reviewable and editable by hand.
 """
 
@@ -127,7 +127,7 @@ def user_message(recipe: Recipe, notes: list[str]) -> str:
 
 
 def ask_llm(recipe: Recipe, notes: list[str], model: str, url: str = OLLAMA_URL,
-            seed: int = 42, timeout: int = 120) -> list[dict]:
+            seed: int = 42, cpu: bool = False) -> list[dict]:
     """Return the LLM's per-step fields. Raises on transport or JSON errors."""
     body = {
         "model": model,
@@ -136,7 +136,9 @@ def ask_llm(recipe: Recipe, notes: list[str], model: str, url: str = OLLAMA_URL,
         "keep_alive": 0,  # unload right away: Stable Diffusion needs the whole GPU
         # Cap the output: with a JSON schema, small models sometimes never stop.
         "options": {"temperature": 0.2, "seed": seed,
-                    "num_predict": 120 * len(recipe.steps) + 100},
+                    "num_predict": 120 * len(recipe.steps) + 100,
+                    # num_gpu 0 runs on the CPU: for models too big for a small GPU.
+                    **({"num_gpu": 0} if cpu else {})},
         "messages": [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": EXAMPLE_USER},
@@ -145,6 +147,8 @@ def ask_llm(recipe: Recipe, notes: list[str], model: str, url: str = OLLAMA_URL,
         ],
     }
     req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    # CPU generation is several times slower than on the GPU.
+    timeout = (900 if cpu else 120) + (60 if cpu else 10) * len(recipe.steps)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         content = json.loads(resp.read())["message"]["content"]
     return json.loads(content)["steps"]
@@ -215,9 +219,10 @@ def to_step_prompts(fields: list[dict], recipe: Recipe,
 
 
 def build_llm_prompts(recipe: Recipe, model: str = DEFAULT_LLM, cache_dir: Path = DEFAULT_CACHE,
-                      refresh: bool = False, verbose: bool = True) -> list[StepPrompt]:
+                      refresh: bool = False, verbose: bool = True,
+                      cpu: bool = False) -> list[StepPrompt]:
     """Return how to produce each step's image, using the LLM where it gives valid fields."""
-    cache = cache_dir / f"{recipe.id}.json"
+    cache = cache_dir / f"{recipe.id}-{re.sub(r'[^A-Za-z0-9.]+', '_', model)}.json"
     rules = build_prompts(recipe)
     fields: list[dict] = []
     if cache.exists() and not refresh:
@@ -230,7 +235,7 @@ def build_llm_prompts(recipe: Recipe, model: str = DEFAULT_LLM, cache_dir: Path 
     notes = [p.text.replace(f", {STYLE}", "") for p in rules]
     for attempt in range(0 if fields else 2):
         try:
-            fields = ask_llm(recipe, notes, model, seed=42 + attempt)
+            fields = ask_llm(recipe, notes, model, seed=42 + attempt, cpu=cpu)
             if len(fields) == len(recipe.steps):
                 break
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError) as e:
@@ -257,14 +262,15 @@ def main() -> int:
     parser.add_argument("--csv", default=DEFAULT_CSV, help="Path to the recipes CSV")
     parser.add_argument("--llm", default=DEFAULT_LLM, help="Ollama model name")
     parser.add_argument("--refresh", action="store_true", help="Ignore the cache and ask again")
+    parser.add_argument("--cpu", action="store_true", help="Run the LLM on the CPU (num_gpu 0)")
     args = parser.parse_args()
     try:
         recipe = get_recipe(args.title, args.csv)
     except KeyError as e:
         print(e.args[0], file=sys.stderr)
         return 1
-    for i, (step, p) in enumerate(zip(recipe.steps, build_llm_prompts(recipe, args.llm,
-                                                                      refresh=args.refresh)), 1):
+    for i, (step, p) in enumerate(zip(recipe.steps, build_llm_prompts(
+            recipe, args.llm, refresh=args.refresh, cpu=args.cpu)), 1):
         how = (f"img2img from step {p.init_from + 1}" if p.init_from is not None else
                f"same image as step {p.copy_of + 1}" if p.copy_of is not None else "text2img")
         print(f"{i}. {step}\n   -> {p.text}\n      [{how}]")

@@ -1,10 +1,13 @@
 """Side-by-side comparison of rule-based and LLM-assisted step images.
 
 Writes site/compare.html: for each chosen recipe and step, the step text, then
-the rule-based prompt and image next to the LLM prompt and image. Rule-based
-images come from images/, LLM ones from images-llm/ (generate them with
-generate_images.py --prompts llm --out images-llm). LLM prompts are read from
-the prompts/ cache.
+the rule-based prompt and image next to one column per LLM. Rule-based images
+come from images/; each LLM column is given as MODEL=DIR, e.g.
+
+    compare_prompts.py --llm llama3.2:3b=images-llm --llm llama3.1:8b=images-llm-8b
+
+(generate them with generate_images.py --prompts llm --llm MODEL --out DIR).
+LLM prompts are read from the prompts/ cache.
 """
 
 import argparse
@@ -18,7 +21,7 @@ from prompts import STYLE, StepPrompt, build_prompts
 from recipes import DEFAULT_CSV
 
 EXTRA_CSS = """
-.cmp { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.cmp { display: grid; grid-template-columns: repeat(var(--cols), 1fr); gap: 14px; }
 .cmp h3 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em;
   color: var(--muted); margin: 0 0 6px; }
 .cmp figure { margin: 0; aspect-ratio: 1; border-radius: 8px; overflow: hidden;
@@ -54,24 +57,30 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Build the rules-vs-LLM comparison page.")
     parser.add_argument("ids", nargs="*", type=int, default=[0, 1, 2, 3], help="Recipe ids")
     parser.add_argument("--csv", default=DEFAULT_CSV)
-    parser.add_argument("--llm", default=DEFAULT_LLM)
+    parser.add_argument("--llm", action="append", metavar="MODEL=DIR",
+                        help=f"LLM column (repeatable; default {DEFAULT_LLM}=images-llm)")
     parser.add_argument("--out", type=Path, default=DEFAULT_SITE)
     args = parser.parse_args()
 
+    columns = [c.split("=", 1) for c in (args.llm or [f"{DEFAULT_LLM}=images-llm"])]
     site = args.out.resolve()
     site.mkdir(parents=True, exist_ok=True)
     recipes = {r.id: r for r in load_recipes(args.csv)}
     sections = []
     for rid in args.ids:
         r = recipes[rid]
-        rules, llm = build_prompts(r), build_llm_prompts(r, args.llm, verbose=False)
+        rules = build_prompts(r)
+        llms = [(model, folder, build_llm_prompts(r, model, verbose=False))
+                for model, folder in columns]
         rows = []
         for i, step in enumerate(r.steps):
             rows.append(
-                f'<div class="row"><p>{i + 1}. {escape(step)}</p><div class="cmp">'
+                f'<div class="row"><p>{i + 1}. {escape(step)}</p>'
+                f'<div class="cmp" style="--cols: {1 + len(llms)}">'
                 + cell("Rule-based", rules[i], ROOT / "images" / str(rid) / f"{i + 1}.png", site)
-                + cell(f"LLM ({escape(args.llm)})", llm[i],
-                       ROOT / "images-llm" / str(rid) / f"{i + 1}.png", site)
+                + "".join(cell(f"LLM ({escape(model)})", prompts[i],
+                               ROOT / folder / str(rid) / f"{i + 1}.png", site)
+                          for model, folder, prompts in llms)
                 + "</div></div>"
             )
         sections.append(f'<h2 class="recipe"><a href="recipe-{rid}.html">{escape(r.title)}</a></h2>'
