@@ -1,0 +1,13 @@
+[project]
+name = "cooking-recipes"
+version = "0.1.0"
+description = "Cooking recipes with an image for each step"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "diffusers",
+    "transformers",
+    "accelerate",
+    "peft>=0.22.0",
+]

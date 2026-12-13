@@ -1,3 +1,9 @@
+# Skip data
+data/
+# Generated step images
+images/
+# Generated browsing site
+site/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
