@@ -9,18 +9,26 @@ Tuned for small GPUs (tested on a 4 GB GTX 1650 under WSL2):
   image (about 60 s per image on a GTX 1650 instead of about 6 minutes).
 - Model CPU offload, attention slicing and VAE tiling to stay within 4 GB.
 - Safety checker disabled (saves VRAM; it also blanks false positives).
+
+How each step is made comes from prompts.build_prompts: most steps are
+text-to-image with their own seed (seed + step number) so similar steps still
+differ; steps showing the dish (shaping, cooling) are img2img from the finished
+dish image so they match it; steps with nothing visual reuse the previous image.
 """
 
 import argparse
+import math
+import shutil
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-from diffusers import LCMScheduler, StableDiffusionPipeline
+from diffusers import LCMScheduler, StableDiffusionImg2ImgPipeline, StableDiffusionPipeline
+from PIL import Image
 
-from prompts import build_prompts
+from prompts import build_prompts, generation_order
 from recipes import DEFAULT_CSV, Recipe, get_recipe
 
 DEFAULT_MODEL = "stable-diffusion-v1-5/stable-diffusion-v1-5"
@@ -56,6 +64,21 @@ def load_pipeline(
     return pipe
 
 
+def encode_image(pipe: StableDiffusionPipeline, image: Image.Image) -> torch.Tensor:
+    """Encode an image to latents for img2img, then free the VAE from the GPU.
+
+    Passing a PIL image to img2img makes it run the VAE encoder before the
+    UNet, and model CPU offload then leaves the VAE on the GPU next to the
+    UNet. On a 4 GB card that overflows into shared memory and makes img2img
+    about 4x slower, so the encoding is done here and the hooks reset.
+    """
+    x = pipe.image_processor.preprocess(image).to(pipe._execution_device, pipe.vae.dtype)
+    with torch.no_grad():
+        latents = pipe.vae.encode(x).latent_dist.mode() * pipe.vae.config.scaling_factor
+    pipe.maybe_free_model_hooks()
+    return latents
+
+
 def generate_step_images(
     pipe: StableDiffusionPipeline,
     recipe: Recipe,
@@ -65,27 +88,55 @@ def generate_step_images(
     guidance: float = 1.0,
     overwrite: bool = False,
 ) -> list[Path]:
-    """Generate and save an image for each step of the recipe; return the paths."""
+    """Generate and save an image for each step of the recipe; return the paths.
+
+    Steps are produced in dependency order (finished dish before the steps
+    derived from it), but saved under their own step numbers.
+    """
     recipe_dir = out_dir / str(recipe.id)
     recipe_dir.mkdir(parents=True, exist_ok=True)
-    paths = []
-    for i, prompt in enumerate(build_prompts(recipe), 1):
-        path = recipe_dir / f"{i}.png"
-        paths.append(path)
+    prompts = build_prompts(recipe)
+    paths = [recipe_dir / f"{i}.png" for i in range(1, len(prompts) + 1)]
+    img2img = None
+    for idx in generation_order(prompts):
+        p, path, n = prompts[idx], paths[idx], idx + 1
         if path.exists() and not overwrite:
-            print(f"  step {i}: exists, skipping ({path})")
+            print(f"  step {n}: exists, skipping ({path})")
             continue
-        print(f"  step {i}: {prompt}")
-        # Same seed for every step of a recipe keeps the look more consistent.
-        generator = torch.Generator(device="cpu").manual_seed(seed)
+        if p.copy_of is not None:
+            shutil.copyfile(paths[p.copy_of], path)
+            print(f"  step {n}: nothing visual, same image as step {p.copy_of + 1} -> {path}")
+            continue
+        # A different seed per step keeps similar prompts from producing
+        # near-identical pictures; still reproducible for a given --seed.
+        generator = torch.Generator(device="cpu").manual_seed(seed + idx)
         start = time.perf_counter()
-        image = pipe(
-            prompt,
-            negative_prompt=NEGATIVE,
-            num_inference_steps=steps,
-            guidance_scale=guidance,
-            generator=generator,
-        ).images[0]
+        if p.init_from is None:
+            print(f"  step {n}: {p.text}")
+            image = pipe(
+                p.text,
+                negative_prompt=NEGATIVE,
+                num_inference_steps=steps,
+                guidance_scale=guidance,
+                generator=generator,
+            ).images[0]
+        else:
+            print(f"  step {n} (from step {p.init_from + 1}, strength {p.strength}): {p.text}")
+            if img2img is None:
+                # Shares the loaded weights; no extra memory.
+                img2img = StableDiffusionImg2ImgPipeline.from_pipe(pipe)
+                img2img.set_progress_bar_config(disable=True)
+            # img2img only runs strength * steps denoising steps; scale up so the
+            # derived image gets about as many as a text-to-image one.
+            image = img2img(
+                p.text,
+                image=encode_image(pipe, Image.open(paths[p.init_from]).convert("RGB")),
+                strength=p.strength,
+                negative_prompt=NEGATIVE,
+                num_inference_steps=math.ceil(steps / p.strength),
+                guidance_scale=guidance,
+                generator=generator,
+            ).images[0]
         if np.asarray(image).max() == 0:
             raise RuntimeError(
                 "Generated an all-black image (NaNs in half precision?). "
