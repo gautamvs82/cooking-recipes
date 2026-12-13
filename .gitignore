@@ -4,6 +4,9 @@ data/
 images/
 # Generated browsing site
 site/
+# LLM prompt cache and comparison images
+prompts/
+images-llm/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

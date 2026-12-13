@@ -28,7 +28,8 @@ import torch
 from diffusers import LCMScheduler, StableDiffusionImg2ImgPipeline, StableDiffusionPipeline
 from PIL import Image
 
-from prompts import build_prompts, generation_order
+from llm_prompts import DEFAULT_LLM, build_llm_prompts
+from prompts import StepPrompt, build_prompts, generation_order
 from recipes import DEFAULT_CSV, Recipe, get_recipe
 
 DEFAULT_MODEL = "stable-diffusion-v1-5/stable-diffusion-v1-5"
@@ -87,6 +88,7 @@ def generate_step_images(
     steps: int = 6,
     guidance: float = 1.0,
     overwrite: bool = False,
+    prompts: list[StepPrompt] | None = None,
 ) -> list[Path]:
     """Generate and save an image for each step of the recipe; return the paths.
 
@@ -95,7 +97,7 @@ def generate_step_images(
     """
     recipe_dir = out_dir / str(recipe.id)
     recipe_dir.mkdir(parents=True, exist_ok=True)
-    prompts = build_prompts(recipe)
+    prompts = prompts if prompts is not None else build_prompts(recipe)
     paths = [recipe_dir / f"{i}.png" for i in range(1, len(prompts) + 1)]
     img2img = None
     for idx in generation_order(prompts):
@@ -149,9 +151,14 @@ def generate_step_images(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate an image for each recipe step.")
-    parser.add_argument("title", help='Recipe title, e.g. "No-Bake Nut Cookies"')
+    parser.add_argument("titles", nargs="+", help='Recipe title(s), e.g. "No-Bake Nut Cookies"')
     parser.add_argument("--csv", default=DEFAULT_CSV, help="Path to the recipes CSV")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output directory")
+    parser.add_argument(
+        "--prompts", choices=["rules", "llm"], default="rules",
+        help="Prompt source: rule-based, or LLM-described with rule fallback (needs Ollama)",
+    )
+    parser.add_argument("--llm", default=DEFAULT_LLM, help="Ollama model for --prompts llm")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face model id or local path")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -169,10 +176,20 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        recipe = get_recipe(args.title, args.csv)
+        recipes = [get_recipe(t, args.csv) for t in args.titles]
     except KeyError as e:
         print(e.args[0], file=sys.stderr)
         return 1
+
+    # Build every prompt before loading Stable Diffusion: the LLM and SD do not
+    # fit on a small GPU together (the LLM is unloaded after each call).
+    plans = {}
+    for r in recipes:
+        if args.prompts == "llm":
+            print(f"Writing prompts with {args.llm}: {r.title}")
+            plans[r.id] = build_llm_prompts(r, args.llm)
+        else:
+            plans[r.id] = build_prompts(r)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cpu":
@@ -182,10 +199,11 @@ def main() -> int:
     guidance = args.guidance if args.guidance is not None else (1.0 if lcm else 7.5)
     pipe = load_pipeline(args.model, device, args.fp16, lcm)
 
-    print(f"{recipe.title} (id {recipe.id}), {len(recipe.steps)} steps")
-    generate_step_images(
-        pipe, recipe, args.out, args.seed, steps, guidance, args.overwrite
-    )
+    for recipe in recipes:
+        print(f"{recipe.title} (id {recipe.id}), {len(recipe.steps)} steps")
+        generate_step_images(
+            pipe, recipe, args.out, args.seed, steps, guidance, args.overwrite, plans[recipe.id]
+        )
     return 0
 
 
